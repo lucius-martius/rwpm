@@ -1,0 +1,664 @@
+#!/usr/bin/env -S emacs -x
+;;; rwpm --- Rimworld Package Manager -*- mode: emacs-lisp; lexical-binding: t -*-
+
+;; Copyright (C) 2026 Lucius Martius
+
+;; This program is free software; you can redistribute it and/or modify
+;; it under the terms of the GNU General Public License as published by
+;; the Free Software Foundation, either version 3 of the License, or
+;; (at your option) any later version.
+
+;; This program is distributed in the hope that it will be useful,
+;; but WITHOUT ANY WARRANTY; without even the implied warranty of
+;; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+;; GNU General Public License for more details.
+
+;; You should have received a copy of the GNU General Public License
+;; along with this program. If not, see <http://www.gnu.org/licenses/>.
+
+;;; Commentary:
+;; This script can be used to install and update rimworld mods from git or from workshop
+
+;;; Code:
+
+(require 'dom)
+(require 'cl-macs)
+(require 'comint)
+(require 'browse-url)
+(require 'vc-git)
+(require 'xdg)
+
+(defconst rwpm-config-file (expand-file-name "rwpm/config.el" (xdg-config-home)))
+
+(defun rwpm-config-reformat ()
+  "Reformat the config file to have the comments on their own line."
+  (goto-char (point-min))
+  (while (not (= (point) (point-max)))
+    (when (looking-at-p (rx "(defvar"))
+      (forward-sexp)
+      (backward-char)
+      (backward-sexp)
+      (delete-char -1)
+      (insert ?\n))
+    (forward-line)))
+
+;; TODO: Read config before here (if it exists), then write it out unconditionally or if changed
+;;       with the values read previously or default, depending if it was read.
+;;       This gives an easy way to update the config format. if values have changed, new ones can
+;;       take the old ones into account to automatically migrate.
+(defun rwpm-config-write-file ()
+  "Writes the config file with the values currently in the program."
+  (with-temp-file rwpm-config-file
+    (insert ";;; config.el --- Rimworld Package Manager Config File -*- lexical-binding: t -*-\n")
+    (insert ";;; Commentary:\n\n")
+    (insert ";; Users should not add functions to this file, but instead create an init.el\n")
+    (insert ";; file in the same directory, that will be loaded by rwpm before config.el, so\n")
+    (insert ";; functions defined there can be used in config.el. This is to allow rwpm to\n")
+    (insert ";; rewrite config.el when settings have been removed or added (still preserving\n")
+    (insert ";; the user's previous settings).\n\n")
+    (insert ";;; Code:\n\n")
+    ;; TODO: Reformat after writing, so comments are broken into the next line
+    (dolist (var '((defvar rimworld-dir "/opt/steam/common/RimWorld"
+                     "By default a function that tries to auto-detect the rimworld directory.
+Can also just be set to a path ot the directory.")
+                   (defvar steamcmd-install-dir (expand-file-name "temp" rimworld-dir)
+                     "A temporary directory where to download the mods.
+The mods will be synced into the rimworld mods directory from here, then it's usually
+going to be cleaned, but there might be files that get left behind here.")
+                   (defvar workshop-request-timeout 4.0
+                     "Sets a timeout between requests to steamcommunity.com.
+This is mostly useful if not using a tor proxy, because steamcommunity.com might
+employ rate-limiting for the type of access we're doing (sending hundreds of requests
+in quick succession, just to scrape the date off them).
+If `workshop-http-proxy' is set, this setting is ignored)")
+                   (defvar workshop-http-proxy nil
+                     "A http-proxy for use with steamcommunity.com.
+This can be useful to circumvent steamcommunity.com's rate-limiting. Ideally this is
+combined with `workshop-tor-controlport' to switch tor routes whenever we are told
+we have sent too many requests.")
+                   (defvar workshop-tor-controlport nil
+                     "")))
+      (insert (format "%S" var))
+      (insert "\n\n"))
+    (insert (format "%S" '(provide 'config)))
+    (insert "\n;;; config.el ends here\n")
+    (rwpm-config-reformat)))
+
+;; TODO: Wrap this into a function and make it read and rewrite the file with updated values
+(unless (file-readable-p rwpm-config-file)
+  (make-directory (file-name-directory rwpm-config-file) t)
+  (rwpm-config-write-file))
+
+(let ((inhibit-message t))
+  (load-file rwpm-config-file))
+
+(defconst workshop-page-url-prefix "https://steamcommunity.com/sharedfiles/filedetails/?id=")
+(defconst script-dir (file-name-directory load-file-name))
+
+(defun print-stdout (string &rest args)
+  "Format STRING with ARGS and print to stdout and flush."
+  (princ (apply #'format string args))
+  (flush-standard-output))
+
+(defun term-erase-line ()
+  "Erases the current line on the terminal."
+  (princ (string ?\e ?\[ ?0 ?G ?\e ?\[ ?2 ?K)))
+
+;; TODO: Make this use internal make-network-process instead.
+(defun tor-cycle-cicuit (server)
+  "Connect to tor SERVER and refresh connection."
+  (let ((proc (open-network-stream "Tor" nil "192.168.1.1" 9051 :type 'plain)))
+    (sleep-for 0.2)))
+
+(defun steamcmd-start-process ()
+  "Start the steamcmd process."
+  (let ((steamcmd-buffer (get-buffer-create "*steamcmd*")))
+    (with-current-buffer steamcmd-buffer
+      (ansi-color-for-comint-mode-on)
+      (comint-mode))
+    (let ((steamcmd-process
+           (start-process-shell-command "steamcmd" steamcmd-buffer
+                                        (concat "flatpak run "
+                                                "--command=steamcmd com.valvesoftware.Steam"
+                                                " +force_install_dir " steamcmd-install-dir
+                                                " +login anonymous"
+                                                ))))
+      (set-process-filter steamcmd-process 'comint-output-filter))))
+
+(defun steamcmd-run-command (command)
+  "Hand the given COMMAND to the steamcmd process and execute it."
+  (if-let ((scmd-buffer (get-buffer "*steamcmd*")))
+      (with-current-buffer scmd-buffer
+        (while (not (looking-back "Steam>" nil))
+          (sleep-for 0.1))
+        (erase-buffer)
+        (process-send-string "steamcmd" (concat command "\n")))
+    (error "Error: Steamcmd buffer does not exist")))
+
+(defun steamcmd-wait-for-cmd ()
+  "Sleep until the current command has finished."
+  (with-current-buffer "*steamcmd*"
+    (while (not (looking-back "Steam>" nil))
+      (unless (process-live-p (get-process "steamcmd"))
+        (error "SteamCMD crashed"))
+      (sleep-for 1)
+      (print-stdout "."))))
+
+(defun steamcmd-eval-last-cmd-status ()
+  "Print OK or Error depending on the result of the last steamcmd command.
+
+An error is signalled in case the result can not be determined."
+  (with-current-buffer "*steamcmd*"
+    (if (or (looking-back (rx "Success. Downloaded item" (*? anything)) nil)
+            (looking-back (rx "Waiting for user info...OK" (*? anything)) nil))
+        (progn (print-stdout " OK\n") t)
+      (unless (looking-back (rx "ERROR!" (*? anything)) nil)
+        (error "Error: Unclear result!"))
+      (print-stdout " Error\n")
+      nil)))
+
+(defun workshop-init ()
+  "Start SteamCMD and get it ready for the following commands."
+  (print-stdout "Starting SteamCMD")
+  (delete-directory (expand-file-name "userdata" steamcmd-install-dir) t)
+  (steamcmd-start-process)
+  (steamcmd-wait-for-cmd)
+  (unless (steamcmd-eval-last-cmd-status)
+    (error "Failed to start SteamCMD")))
+
+(defun workshop-download-item (mod &optional no-commit)
+  "Download the current version of the MOD.
+If NO-COMMIT is non-nil, the mod will not be commited to git after download."
+  (let ((id (alist-get 'workshop-id mod)))
+    (print-stdout "Downloading %s" id)
+    (steamcmd-run-command (concat "workshop_download_item 294100 " id))
+    (steamcmd-wait-for-cmd)
+    (let ((timestamp (format-time-string "%Y-%m-%d %H:%M"
+                                         (workshop-get-remote-timestamp mod))))
+      (if (steamcmd-eval-last-cmd-status)
+          (let* ((steamapps-dir (expand-file-name "steamapps" steamcmd-install-dir))
+                 (source (expand-file-name (concat "workshop/content/294100/" id "/")
+                                           steamapps-dir))
+                 (source-modinfo (mod-get-info-from-dir source))
+                 (target (expand-file-name (alist-get 'package-id source-modinfo))))
+            (if (zerop (call-process "rsync" nil "temp" nil
+                                     "-a" "--chmod=Du=rwx,Dg=rx,Do=rx,Fu=rw,Fg=r,Fo=r"
+                                     "--delete" "--exclude=.git*" "--exclude=.vs" source target))
+                (setq mod (mod-get-info-from-dir target))
+              (with-current-buffer "temp"
+                (print-stdout (buffer-string)))
+              (error "Rsyncing the mod into mod directory failed"))
+            (delete-directory steamapps-dir t)
+            (with-temp-file (expand-file-name "About/timestamp.txt" target)
+              (insert timestamp))
+            (unless no-commit
+              (mod-add-and-commit-mod-files mod)))
+        (print-stdout "steamcmd-eval-last-cmd-status: unsuccessful\n")
+        (error "Failed to download item")))))
+
+(defun workshop-parse-datestring (datestring)
+  "Parse a DATESTRING from the workshop and return time."
+  (when (string-match (rx (or (group (= 3 alpha)) (group (** 1 2 digit))) " "
+                          (or (group (= 3 alpha)) (group (** 1 2 digit)))
+                          (? ", " (group (= 4 digit))) " @ "
+                          (group (** 1 2 digit)) ":"
+                          (group (= 2 digit)) (? (group "pm")))
+                      datestring)
+    (date-to-time (format "%s %s %s %d:%s"
+                          (or (match-string 1 datestring)
+                              (match-string 2 datestring))
+                          (or (match-string 3 datestring)
+                              (match-string 4 datestring))
+                          (or (match-string 5 datestring)
+                              (format-time-string "%Y" (current-time)))
+                          (+ (string-to-number (match-string 6 datestring))
+                             (if (match-string 8 datestring) 12 0))
+                          (match-string 7 datestring)))))
+
+(defun workshop-reset-tor-connection ()
+  "Reset the tor connection via the control port."
+  (call-process "bash" nil nil nil "-c"
+                (concat "echo -e '"
+                        "AUTHENTICATE \""
+                        (caddr workshop-tor-controlport) "\"\r\n"
+                        "signal NEWNYM\r\nQUIT"
+                        "' | nc "
+                        (car workshop-tor-controlport) " "
+                        (number-to-string (cadr workshop-tor-controlport))))
+  (sleep-for 0.2))
+
+(defun workshop-retrieve-workshop-page (id)
+  "Retrieve the workshop page with the given ID."
+  (let ((inhibit-message t)
+        (url-privacy-level 'paranoid)
+        (url-proxy-services
+         (and workshop-http-proxy
+              (list (cons "https" workshop-http-proxy))))
+        (buf nil))
+    (while (not buf)
+      (setq buf (url-retrieve-synchronously (concat workshop-page-url-prefix id) t t)))
+    buf))
+
+(defun workshop-retrieve-remote-timestamp (mod)
+  "Extract the MOD's current version's timestamp mod from its workshop page."
+  (let ((repeat 5)
+        (return nil))
+    (while (> repeat 0)
+      (with-current-buffer (workshop-retrieve-workshop-page (alist-get 'workshop-id mod))
+        (goto-char (point-min))
+        (if (looking-at-p (rx "HTTP/1.1 " (group "40" num)))
+            (if (= repeat 1)
+                (error "Error Received HTTP status code: %s" (match-string 1))
+              (setq repeat (1- repeat))
+              (workshop-reset-tor-connection)
+              (sleep-for 2))
+          (let* ((start (save-excursion
+                          (and (re-search-forward "<!DOCTYPE html>" (point-max) t)
+                               (match-beginning 0))))
+                 (dom (libxml-parse-html-region)))
+            (if-let* ((labeldom (dom-by-class dom "detailsStatLeft"))
+                      (valuedom (dom-by-class dom "detailsStatRight"))
+                      (posted-idx (cl-loop for node in labeldom
+                                           until (string= (dom-text node) "Posted ")
+                                           count t))
+                      (updated-idx (cl-loop for node in labeldom
+                                            until (string= (dom-text node) "Updated ")
+                                            count t))
+                      (datestring (dom-text (nth (if (= updated-idx (length labeldom))
+                                                     posted-idx
+                                                   updated-idx)
+                                                 valuedom))))
+                (if-let* ((time (workshop-parse-datestring datestring)))
+                    (setq return time
+                          repeat 0)
+                  (term-erase-line)
+                  (print-stdout "Problem with timestamp for \'%s\':\nlabeldom: %S\n valuedom: %S\n"
+                                (alist-get 'package-id mod) labeldom valuedom)
+                  (if (not workshop-tor-controlport)
+                      (progn
+                        (setq repeat 0)
+                        (print-stdout "Failed to get timestamp for \'%s\'.\n" (alist-get 'package-id mod)))
+                    (workshop-reset-tor-connection)
+                    (setq repeat (1- repeat))))
+              (if-let* ((message-block (dom-by-id dom "message"))
+                        (message-text (caddar (dom-by-tag message-block 'h3))))
+                  (cond ((string-prefix-p "There was a problem accessing the item"
+                                          message-text)
+                         (term-erase-line)
+                         (print-stdout "Failed to get mod page for \'%s\'.\n" (alist-get 'package-id mod))
+                         (setq repeat 0))
+                        ((string-prefix-p "You've made too many requests recently"
+                                          message-text)
+                         (if workshop-tor-controlport
+                             (workshop-reset-tor-connection)
+                           (term-erase-line)
+                           (print-stdout "Rate-limited, waiting 2min.\n")
+                           (sleep-for 120))))
+                (print-stdout "%s" dom)
+                (error "Unhandled error while retrieving/parsing mod page")))))))
+    return))
+
+(let ((timestamp-cache nil))
+  (defun workshop-get-remote-timestamp (mod)
+    "Return the remote timestamp for the given ID.
+
+This function caches the timestamp value so it only has to be retrieved once."
+    (let ((id (alist-get 'workshop-id mod)))
+      (or (alist-get id timestamp-cache nil nil #'equal)
+          (setf (alist-get id timestamp-cache nil nil #'equal)
+                (workshop-retrieve-remote-timestamp mod))))))
+
+(defun mod-workshop-update-available-p (mod)
+  "Check if an update is available for MOD."
+  (when-let ((remote-timestamp (workshop-get-remote-timestamp mod)))
+    (time-less-p (alist-get 'ts mod) remote-timestamp)))
+
+(defun mod-workshop-update (mods)
+  "Update the given MODS from workshop."
+  (let ((workshop-initialized nil)
+        (total (length mods)))
+    (seq-do-indexed (lambda (mod idx)
+                      (let ((num-width (number-to-string (length (number-to-string total)))))
+                        (term-erase-line)
+                        (print-stdout (concat "Checking (%" num-width "s/%" num-width "s): \'%s\'")
+                                      (1+ idx) total (alist-get 'name mod)))
+                      (if (mod-workshop-update-available-p mod)
+                          (let ((attempts 0)
+                                (done nil))
+                            (term-erase-line)
+                            (print-stdout "Update available for \'%s\'.\n" (alist-get 'package-id mod))
+                            (unless workshop-initialized
+                              (setq workshop-initialized t)
+                              (workshop-init))
+                            (while (and (not done)
+                                        (< attempts 5))
+                              (condition-case err
+                                  (progn
+                                    (workshop-download-item mod)
+                                    (setq done t))
+                                (error
+                                 (setq attempts (1+ attempts))
+                                 (print-stdout "Failed to download: Retrying (attempt %s)\n"
+                                                       attempts)))))
+                        ;; (print-stdout "No Update.\n")
+                        (when (and (not workshop-http-proxy)
+                                   (< (1+ idx) total))
+                          (sleep-for workshop-request-timeout))))
+                    mods)
+    (term-erase-line)
+    (if workshop-initialized
+        (print-stdout "All updates done!\n")
+      (print-stdout "No workshop mods to update.\n"))))
+
+(defun workshop-format-search-url (strings)
+  "Format a url to search the workshop for the given STRINGS."
+  (format (concat  "https://steamcommunity.com/workshop/browse/"
+                   "?appid=294100&"
+                   "searchtext=%s&"
+                   "childpublishedfileid=0&"
+                   "browsesort=textsearch&"
+                   "section=readytouseitems&"
+                   "requiredtags%%5B%%5D=Mod&"
+                   "requiredtags%%5B%%5D=1.5")
+          (browse-url-url-encode-chars strings (rx (or ?\" ?\+ ?\% ?\$ ?\&)))))
+
+(defun workshop-details (workshopid)
+  "Retrieve the details for the given WORKSHOPID from steam."
+  )
+
+(defun workshop-search (strings)
+  "Search the workshop for mods containing the given STRINGS."
+  (with-current-buffer (let ((inhibit-message t))
+                         (url-retrieve-synchronously (workshop-format-search-url strings)))
+    (let* ((dom (libxml-parse-html-region))
+           (mods-dom (dom-by-class dom "workshopItem")))
+      ;; (message "%S" (nth 5 mods-dom))
+      (dolist (mod-dom mods-dom)
+        (when (equal (dom-attr mod-dom 'class) "workshopItem")
+          (setq mod-dom (seq-filter (lambda (child) (and (listp child)
+                                                         (eq (car child) 'a)))
+                                    (cdr mod-dom)))
+          ;; (message "%s" mod-dom)
+          (let ((workshopid (dom-attr (car mod-dom) 'data-publishedfileid))
+                (title (dom-text (dom-child-by-tag (cadr mod-dom) 'div))))
+            (print-stdout "%s | %s\n" workshopid title)))))))
+
+(defun git-get-remote-branch (repo)
+  "Return the remote branch the REPO is currently is tracking."
+  (with-temp-buffer
+    (when (zerop (call-process "git" nil t nil
+                               "-C" repo "rev-parse" "--abbrev-ref"
+                               "--symbolic-full-name" "@{u}"))
+      (string-clean-whitespace (buffer-string)))))
+
+;; TODO: make this more in line with the workshop-update function, i.e. print (x/y) progress and
+;;       only print an extra line when an update is available.
+(defun mod-git-update (repos)
+  "Update this mod REPOS from git."
+  (dolist (repo repos)
+    (print-stdout "Updating %s... "
+                  (file-name-nondirectory (directory-file-name repo)))
+    (let ((remote-branch (git-get-remote-branch repo)))
+      (if (zerop (call-process "git" nil nil nil "-C" repo "remote" "update"))
+          (if (and remote-branch
+                   (zerop (call-process "git" nil nil nil
+                                        "-C" repo "merge" "--ff-only" remote-branch)))
+              (print-stdout "Done.\n")
+            ;; TODO: Reset to the local branch with the same commit as head
+            ;; Sometimes when merging or rebasing the head detaches and this command fails
+            (print-stdout "Failed to update branch.\n"))
+        (print-stdout "Failed to update the remote refs.\n")))))
+
+(defun git-describe (dir)
+  "Return the version name of the git repo in DIR."
+  (with-temp-buffer
+    (if (zerop (call-process "git" nil t nil "-C" dir "describe" "--tags" "--always"))
+        (buffer-string)
+      (error "Failed during git describe"))))
+
+(defun mod-get-rimworld-version ()
+  "Return the active Rimworld version."
+  (with-temp-buffer
+    (insert-file-contents-literally (expand-file-name "Version.txt" rimworld-dir))
+    (goto-char (point-min))
+    (unless (looking-at (rx (+ num) "." (+ num)))
+      (error "Could not read Rimworld version"))
+    (match-string 0)))
+
+(defun mod-find-rimworld-mod-dir ()
+  "Determine the mod directory of the local rimworld installation.
+TODO: Make this autodetect properly."
+  "/opt/steam/common/RimWorld/Mods")
+
+(defun mod-get-mod-version (dir)
+  "Update the version file in target mod DIR.
+TODO: Generate version file from Assemblies if none exist
+      monodis --assembly file.dll | grep Version
+      can be used, but it's difficult to find the main assembly"
+  (let ((version (cond (((file-readable-p (expand-file-name "About/version.txt" dir)))
+                        ((file-readable-p (expand-file-name "About/Version.xml" dir)))
+                        ((file-readable-p (expand-file-name "About/Manifest.xml" dir)))))))
+    (())))
+
+(defun mod-get-workshopid (mod)
+  "Get the workshop id of MOD and return it with the workshopid added.
+
+If the mod is not a workshop mod, return MOD unmodified."
+  (let ((file (expand-file-name "About/PublishedFileId.txt" (alist-get 'dir mod))))
+    (when (file-readable-p file)
+      (with-temp-buffer
+        (insert-file-contents file)
+        (setf (alist-get 'workshop-id mod) (buffer-string)))))
+  mod)
+
+(defun mod-get-timestamp (mod)
+  "Add the timestamp information to MOD.
+
+If there is not timestamp information, return MOD unmodified."
+  (when-let* ((file (expand-file-name "About/timestamp.txt" (alist-get 'dir mod)))
+              (raw-ts (when (file-readable-p file)
+                        (with-temp-buffer
+                          (insert-file-contents file)
+                          (buffer-string))))
+              (ts (date-to-time raw-ts)))
+    (setf (alist-get 'ts mod) ts))
+  mod)
+
+(defun mod-parse-about-xml (dir)
+  "Parse the information in About.xml in DIR."
+  (let ((mod nil))
+    (with-temp-buffer
+      (insert-file-contents (expand-file-name "About/About.xml" dir))
+      (if-let* ((dom (libxml-parse-xml-region)))
+          (setf (alist-get 'dir mod) dir
+                (alist-get 'name mod) (cadr (alist-get 'name dom))
+                (alist-get 'package-id mod) (cadr (alist-get 'packageId dom)))
+        (error (format "Could not parse About.xml for directory %s" dir))))
+    mod))
+
+(defun mod-get-info-from-dir (dir)
+  "Get an alist of all mod-info for DIR."
+  (let ((mod (mod-parse-about-xml dir)))
+    (setq mod (mod-get-timestamp mod)
+          mod (mod-get-workshopid mod))
+    mod))
+
+(defun mod-add-and-commit-mod-files (mod)
+  "Add the files of the given MOD to git and commits."
+  (let* ((dir (alist-get 'dir mod))
+         (state (vc-git-state dir))
+         (state (if (and (eq state 'edited)
+                         (eq (vc-git-state (expand-file-name "About/About.xml" dir)) 'removed))
+                    'removed
+                  state)))
+    (if (memq state '(edited added unregistered removed))
+        (if (zerop (call-process "git" nil t nil
+                                 "-P" "add" dir))
+            (let* ((verb (cond ((memq state '(added unregistered))
+                                "Add")
+                               ((eq state 'removed)
+                                "Remove")
+                               ((eq state 'edited)
+                                "Update")))
+                   (git-mod-p (file-readable-p (expand-file-name ".git" dir)))
+                   (type (if git-mod-p "git" "workshop"))
+                   (ts-file (expand-file-name "About/timestamp.txt" dir))
+                   (tag (if git-mod-p
+                            (git-describe dir)
+                          (when (file-readable-p ts-file)
+                            (with-temp-buffer
+                              (insert-file-contents-literally ts-file)
+                              (buffer-string)))))
+                   (message (concat (alist-get 'package-id mod) ": " verb
+                                    (if (eq state 'removed)
+                                        (concat " " type " mod")
+                                      (concat " from " type))
+                                    (when tag
+                                      (concat " (" (string-trim tag) ")")))))
+              (unless (zerop (call-process "git" nil t nil "commit" "-m" message))
+                (error "Failed commiting changes"))
+              (print-stdout "Committed changes to %s\n" dir))
+          (error "Failed adding files"))
+      (print-stdout "No changes to \'%s\'\n" dir))))
+
+(defun mod-commit (&optional mod-dirs)
+  "Commit the given MOD-DIRS."
+  (dolist (mod-dir mod-dirs)
+    (let ((mod (list (cons 'package-id mod-dir)
+                     (cons 'dir (expand-file-name mod-dir)))))
+      (mod-add-and-commit-mod-files mod))))
+
+(defun mod-update (&optional args)
+  "Update the mods listed after options in ARGS.
+
+Valid options are:
+  --skip-git
+  --skip-workshop
+
+This will for each mod use git if a .git directory is found or otherwise
+steamcmd if there is an About/PublishedFieldId.txt file in the mod directory."
+  (let* ((--skip-git nil)
+         (--skip-workshop nil)
+         (dirs nil))
+    (while (not dirs)
+      (cond ((string= (car args) "--skip-git")
+             (setq --skip-git t)
+             (setq args (cdr args)))
+            ((string= (car args) "--skip-workshop")
+             (setq --skip-workshop t)
+             (setq args (cdr args)))
+            ((not args)
+             (setq dirs (mod-glob-mod-dirs)))
+            (t (setq dirs args))))
+    (setq dirs (mapcar (lambda (arg) (expand-file-name arg default-directory)) dirs))
+    (setq dirs (mapcar 'expand-file-name dirs))
+    (let (git-dirs workshop-dirs)
+      (dolist (dir dirs)
+        (cond ((not (file-accessible-directory-p dir))
+               (error "Directory \"%s\" is inaccessible" dir))
+              ((file-symlink-p dir) t)
+              ((file-readable-p (expand-file-name ".git" dir))
+               (cl-pushnew dir git-dirs))
+              ((file-readable-p (expand-file-name "About/PublishedFileId.txt" dir))
+               (cl-pushnew dir workshop-dirs))))
+      (when (and (not --skip-git) git-dirs)
+        (print-stdout "Updating Git Repos:\n")
+        (mod-git-update git-dirs))
+      (when (and (not --skip-workshop) workshop-dirs)
+        (mod-workshop-update (mapcar #'mod-get-info-from-dir workshop-dirs))))))
+
+(defun mod-add (args)
+  "Add the mods under the given ARGS."
+  (let (workshop-ids git-urls no-commit)
+    (dolist (arg args)
+      (cond ((string-match (eval `(rx ,workshop-page-url-prefix
+                                      (group (+ digit)) (? (seq ?\& (*? any)))))
+                           arg)
+             (cl-pushnew (match-string 1 arg) workshop-ids))
+            ((string-match-p (rx (+? digit)) arg)
+             (cl-pushnew arg workshop-ids))
+            ;; TODO: Validate git urls. For now everything else is a git url
+            ((string= "--no-commit" arg)
+             (setq no-commit t))
+            (t (cl-pushnew arg git-urls))))
+    (when workshop-ids
+      (workshop-init))
+    (dolist (id workshop-ids)
+        (let ((attempts 0) done)
+          (while (and (not done)
+                      (< attempts 5))
+            (print-stdout "Adding %s...\n" id)
+            (condition-case err
+                (progn
+                  (workshop-download-item (list (cons 'workshop-id id)) no-commit)
+                  (setq done t))
+              (error
+               (print-stdout "Err: %s\n" err)
+               (setq attempts (1+ attempts))
+               (print-stdout "Failed to download: Retrying (attempt %s)\n" attempts))))))
+    ;; TODO: Add git
+    ))
+
+(defun mod-remove (args)
+  "Remove the mods described by ARGS."
+  (dolist (arg args)))
+
+(defun mod-glob-mod-dirs ()
+  "List all mod directories in the current working directory."
+  (cl-remove-if-not (lambda (file)
+                      (and (file-accessible-directory-p file)
+                           (file-readable-p (expand-file-name "About/About.xml"
+                                                              file))))
+                    (directory-files default-directory)))
+
+(defun mod-fix-id (&optional args)
+  "Fix the names of the mod folders given as ARGS to align with their packageIds."
+  (unless args
+    (setq args (mod-glob-mod-dirs)))
+  (setq args (mapcar (lambda (arg) (expand-file-name arg default-directory)) args))
+  (dolist (arg args)
+    (let ((name (file-name-nondirectory arg))
+          (packageid (alist-get 'package-id (mod-get-info-from-dir arg))))
+      (unless (string= name packageid)
+        (print-stdout "Renaming Mod \'%s\' to \'%s\'.\n" name packageid)
+        (if (file-readable-p (expand-file-name ".git" arg))
+            (unless (zerop (call-process "git" nil nil nil "mv" name packageid))
+              (print-stdout "Command \"git mv\" failed.\n"))
+          (rename-file name packageid))))))
+
+(defun mod-print-help ()
+  "Print the text of the help command."
+  (message "%s" default-directory))
+
+(defun mod-test (args)
+  "Command to test stuff ARGS."
+  ;; (message "%s" (mod-get-packageid (car args)))
+  (message "%s" (vc-git-state (car args)))
+  )
+
+(let ((cmd (car command-line-args-left))
+      (args (cdr command-line-args-left))
+      (default-directory (mod-find-rimworld-mod-dir)))
+  (cond ((string= cmd "add")
+         (mod-add args))
+        ((string= cmd "remove")
+         (mod-remove args))
+        ((string= cmd "search")
+         (workshop-search (car args)))
+        ((string= cmd "show")
+         (workshop-show (car args)))
+        ((string= cmd "commit")
+         (mod-commit args))
+        ((string= cmd "update")
+         (mod-update args))
+        ((string= cmd "fix-id")
+         (mod-fix-id args))
+        ((string= cmd "help")
+         (mod-print-help))
+        ((string= cmd "test")
+         (mod-test args))
+        (t (mod-print-help)
+           (print-sterr(format"Unknown CMD %s" cmd)))))
+
+(provide 'rwpm)
+;;; rwpm ends here

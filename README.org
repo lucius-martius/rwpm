@@ -1,0 +1,34 @@
+* rwpm - A package manager for Rimworld written in Emacs Lisp
+
+** Description
+
+rwpm can download mods from steam workshop or git into your rimworld mods folder and keep them up-to-date. It also has a range of useful utilities to mange mods, especially when using a git repository.
+
+This has been written as an emacs lisp script, but is not an emacs package. This was a deliberate design decision, so it can be used in any shell, outside emacs by people who don't have their whole workflow in emacs.
+
+** Todo
+
++ Adding git mods
++ Fixing output for updating git mods
++ Searching for mods on the workshop
++ Commands for looking at the update history of a mod and for rollback to a previous version
++ Sorting mod lists via the community database
++ Hooks
++ Print proper help on command-line
++ Code quality improvements
+
+** Installation
+
+Copy the =rwpm= script to any place within your =$PATH= and you should be good.
+
+Since this is an emacs lisp script, obviously Emacs needs to be installed on your system, but since the script doesn't touch any part of your config there is no further setup necessary of emacs itself.
+
+Updating huge modlists with hundreds of workshop mods will get you rate-limited by the steam community site. This is really their own fault, since their APIs are only open for game developers and regular people can not call the APIs to get workshop information in an efficient low-bandwidth way. To bypass the rate-limit you will need to install tor and set it in the config file (see the comments there), otherwise updating will take a very long time.
+
+** Usage
+
+ On a first run (call something like =rwpm status=) a config file will be created in =~/.config/rwpm=. It contains global variable definitions that you will want to take a look at and are necessary for the correct operation of the =update= and =add= commands.
+
+ =rwpm= also allows for an =~/.config/rwpm/init.el= file to be created by the user. This is sourced after the function definitions, but before config reading and command execution, so it allows to change about anything in rwpm with regular emacs facilities, like advice or by defining functions that will can be used inside the config file.
+
+ To make the most use out of =rwpm=, you will want to keep your mods directory or even the entire rimworld directory in a git repository. If git is set up like that, =rwpm= will commit mods on =add= or =update= unless the =--no-commit= flag is supplied. If set, a mod can be downloaded, tried out, and if you like it, commit it with =rwpm commit <packageId>=.
