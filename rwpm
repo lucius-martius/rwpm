@@ -236,7 +236,7 @@ If NO-COMMIT is non-nil, the mod will not be commited to git after download."
               (list (cons "https" workshop-http-proxy))))
         (buf nil))
     (while (not buf)
-      (setq buf (url-retrieve-synchronously (concat workshop-page-url-prefix id) t t)))
+      (setq buf (url-retrieve-synchronously (concat workshop-page-url-prefix id) t t 5)))
     buf))
 
 (defun workshop-retrieve-remote-timestamp (mod)
