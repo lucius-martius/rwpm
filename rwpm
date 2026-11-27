@@ -472,11 +472,14 @@ If there is not timestamp information, return MOD unmodified."
   (let ((mod nil))
     (with-temp-buffer
       (insert-file-contents (expand-file-name "About/About.xml" dir))
-      (if-let* ((dom (libxml-parse-xml-region)))
+      (xml-remove-comments (point-min) (point-max))
+      (if-let* ((dom (libxml-parse-xml-region))
+                (name (cadr (alist-get 'name dom)))
+                (package-id (cadr (alist-get 'packageId dom))))
           (setf (alist-get 'dir mod) dir
-                (alist-get 'name mod) (cadr (alist-get 'name dom))
-                (alist-get 'package-id mod) (cadr (alist-get 'packageId dom)))
-        (error (format "Could not parse About.xml for directory %s" dir))))
+                (alist-get 'name mod) name
+                (alist-get 'package-id mod) package-id)
+        (error (format "Could not parse About.xml for directory %s:\n%s" dir dom))))
     mod))
 
 (defun mod-get-info-from-dir (dir)
