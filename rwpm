@@ -246,56 +246,59 @@ If NO-COMMIT is non-nil, the mod will not be commited to git after download."
     (while (> repeat 0)
       (with-current-buffer (workshop-retrieve-workshop-page (alist-get 'workshop-id mod))
         (goto-char (point-min))
-        (if (looking-at-p (rx "HTTP/1.1 " (group "40" num)))
-            (if (= repeat 1)
-                (error "Error Received HTTP status code: %s" (match-string 1))
-              (setq repeat (1- repeat))
-              (workshop-reset-tor-connection)
-              (sleep-for 2))
-          (let* ((start (save-excursion
-                          (and (re-search-forward "<!DOCTYPE html>" (point-max) t)
-                               (match-beginning 0))))
-                 (dom (libxml-parse-html-region)))
-            (if-let* ((labeldom (dom-by-class dom "detailsStatLeft"))
-                      (valuedom (dom-by-class dom "detailsStatRight"))
-                      (posted-idx (cl-loop for node in labeldom
-                                           until (string= (dom-text node) "Posted ")
-                                           count t))
-                      (updated-idx (cl-loop for node in labeldom
-                                            until (string= (dom-text node) "Updated ")
-                                            count t))
-                      (datestring (dom-text (nth (if (= updated-idx (length labeldom))
-                                                     posted-idx
-                                                   updated-idx)
-                                                 valuedom))))
-                (if-let* ((time (workshop-parse-datestring datestring)))
-                    (setq return time
-                          repeat 0)
-                  (term-erase-line)
-                  (print-stdout "Problem with timestamp for \'%s\':\nlabeldom: %S\n valuedom: %S\n"
-                                (alist-get 'package-id mod) labeldom valuedom)
-                  (if (not workshop-tor-controlport)
-                      (progn
-                        (setq repeat 0)
-                        (print-stdout "Failed to get timestamp for \'%s\'.\n" (alist-get 'package-id mod)))
-                    (workshop-reset-tor-connection)
-                    (setq repeat (1- repeat))))
-              (if-let* ((message-block (dom-by-id dom "message"))
-                        (message-text (caddar (dom-by-tag message-block 'h3))))
-                  (cond ((string-prefix-p "There was a problem accessing the item"
-                                          message-text)
-                         (term-erase-line)
-                         (print-stdout "Failed to get mod page for \'%s\'.\n" (alist-get 'package-id mod))
-                         (setq repeat 0))
-                        ((string-prefix-p "You've made too many requests recently"
-                                          message-text)
-                         (if workshop-tor-controlport
-                             (workshop-reset-tor-connection)
+        (let ((status (and (looking-at (rx "HTTP/1.1 " (group (= 3 num))))
+                           (string-to-number (match-string 1)))))
+          (cond
+           ((memql status '(403 429 500 502))
+            (workshop-reset-tor-connection)
+            (setq repeat (1- repeat)))
+           ((= status 200)
+            (let* ((start (save-excursion
+                            (and (re-search-forward "<!DOCTYPE html>" (point-max) t)
+                                 (match-beginning 0))))
+                   (dom (libxml-parse-html-region)))
+              (if-let* ((labeldom (dom-by-class dom "detailsStatLeft"))
+                        (valuedom (dom-by-class dom "detailsStatRight"))
+                        (posted-idx (cl-loop for node in labeldom
+                                             until (string= (dom-text node) "Posted ")
+                                             count t))
+                        (updated-idx (cl-loop for node in labeldom
+                                              until (string= (dom-text node) "Updated ")
+                                              count t))
+                        (datestring (dom-text (nth (if (= updated-idx (length labeldom))
+                                                       posted-idx
+                                                     updated-idx)
+                                                   valuedom))))
+                  (if-let* ((time (workshop-parse-datestring datestring)))
+                      (setq return time
+                            repeat 0)
+                    (term-erase-line)
+                    (print-stdout "Problem with timestamp for \'%s\':\nlabeldom: %S\n valuedom: %S\n"
+                                  (alist-get 'package-id mod) labeldom valuedom)
+                    (if (not workshop-tor-controlport)
+                        (progn
+                          (setq repeat 0)
+                          (print-stdout "Failed to get timestamp for \'%s\'.\n" (alist-get 'package-id mod)))
+                      (workshop-reset-tor-connection)
+                      (setq repeat (1- repeat))))
+                (if-let* ((message-block (dom-by-id dom "message"))
+                          (message-text (caddar (dom-by-tag message-block 'h3))))
+                    (cond ((string-prefix-p "There was a problem accessing the item"
+                                            message-text)
                            (term-erase-line)
-                           (print-stdout "Rate-limited, waiting 2min.\n")
-                           (sleep-for 120))))
-                (print-stdout "%s" dom)
-                (error "Unhandled error while retrieving/parsing mod page")))))))
+                           (print-stdout "Failed to get mod page for \'%s\'.\n" (alist-get 'package-id mod))
+                           (setq repeat 0))
+                          ((string-prefix-p "You've made too many requests recently"
+                                            message-text)
+                           (if workshop-tor-controlport
+                               (workshop-reset-tor-connection)
+                             (term-erase-line)
+                             (print-stdout "Rate-limited, waiting 2min.\n")
+                             (sleep-for 120))))
+                  ;; (print-stdout "%s" dom)
+                  (print-stdout "%s" (buffer-string))
+                  (error "Unhandled error while retrieving/parsing mod page")))))
+           (t (error "Error Received HTTP status code: %s" (match-string 1)))))))
     return))
 
 (let ((timestamp-cache nil))
